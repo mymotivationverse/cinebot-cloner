@@ -23,11 +23,33 @@ def log(msg: str):
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SESSION_STRING = os.environ["SESSION_STRING"]
-TARGET_CHANNEL = int(os.environ["TARGET_CHANNEL_ID"])
 MONGO_URI = os.environ["MONGO_URI"]
 
+
+def parse_target_channel(raw_val: str):
+    val = (raw_val or "").strip()
+    if val.startswith("https://t.me/"):
+        val = val.replace("https://t.me/", "", 1).strip("/").split("/")[0]
+    elif val.startswith("http://t.me/"):
+        val = val.replace("http://t.me/", "", 1).strip("/").split("/")[0]
+
+    # Agar numeric ID hai (jaise -1001234567890) toh int mein convert karein
+    if re.fullmatch(r"-?\d+", val):
+        return int(val)
+
+    # Agar @username ya username hai toh @ ke saath return karein
+    clean_user = val.lstrip("@")
+    return f"@{clean_user}" if clean_user else val
+
+
+TARGET_CHANNEL = parse_target_channel(os.environ["TARGET_CHANNEL_ID"])
+
 raw_bot = os.environ.get("TARGET_BOT", "Icineeprobot").strip()
-TARGET_BOT = raw_bot.replace("https://t.me/", "").replace("http://t.me/", "").lstrip("@").split("/")[0]
+if raw_bot.startswith("https://t.me/"):
+    raw_bot = raw_bot.replace("https://t.me/", "", 1)
+elif raw_bot.startswith("http://t.me/"):
+    raw_bot = raw_bot.replace("http://t.me/", "", 1)
+TARGET_BOT = raw_bot.lstrip("@").strip("/").split("/")[0]
 
 MONGO_DB = os.environ.get("MONGO_DB", "cinebot_archiver")
 DELAY_SECONDS = float(os.environ.get("DELAY_SECONDS", "3.0"))
@@ -84,7 +106,24 @@ app = Client(
 )
 
 
-async def process_query(client: Client, query: str, sent_col, state_col):
+async def resolve_destination_chat(client: Client, target):
+    """Dialogs se peer cache load karke target chat ID/username resolve karta hai."""
+    try:
+        async for _ in client.get_dialogs():
+            pass
+    except Exception as e:
+        log(f"[WARN] get_dialogs issue: {repr(e)}")
+
+    try:
+        chat = await client.get_chat(target)
+        log(f"[TARGET] Resolved -> {getattr(chat, 'title', '') or target} ({getattr(chat, 'id', target)})")
+        return getattr(chat, "id", target)
+    except Exception as e:
+        log(f"[WARN] get_chat({target}) issue: {repr(e)} — will try copy_message directly.")
+        return target
+
+
+async def process_query(client: Client, query: str, dest_chat, sent_col, state_col):
     log(f"[QUERY] Searching '{query}' on @{TARGET_BOT}...")
     try:
         inline_res = await client.get_inline_bot_results(TARGET_BOT, query=query)
@@ -108,7 +147,6 @@ async def process_query(client: Client, query: str, sent_col, state_col):
             log(f"[SKIP-PRE] ({idx}/{len(results)}) {pre_key[:65]}")
             continue
 
-        # Send hone se pehle Saved Messages ka last message ID note karein
         last_saved_id = 0
         async for m in client.get_chat_history("me", limit=1):
             last_saved_id = m.id
@@ -129,7 +167,6 @@ async def process_query(client: Client, query: str, sent_col, state_col):
             await asyncio.sleep(2)
             continue
 
-        # Saved Messages mein newly arrived message fetch karein
         await asyncio.sleep(1.0)
         new_msg = None
         async for m in client.get_chat_history("me", limit=3):
@@ -138,7 +175,7 @@ async def process_query(client: Client, query: str, sent_col, state_col):
                 break
 
         if not new_msg:
-            log(f"[WARN] ({idx}/{len(results)}) Saved Messages me naya msg nahi mila.")
+            log(f"[WARN] ({idx}/{len(results)}) Saved Messages mein naya message nahi mila.")
             continue
 
         final_key = build_final_key(item, new_msg)
@@ -153,9 +190,8 @@ async def process_query(client: Client, query: str, sent_col, state_col):
             continue
 
         try:
-            # Saved Messages se bina forward tag ke Target Channel mein copy
             await client.copy_message(
-                chat_id=TARGET_CHANNEL,
+                chat_id=dest_chat,
                 from_chat_id="me",
                 message_id=new_msg.id,
             )
@@ -173,7 +209,7 @@ async def process_query(client: Client, query: str, sent_col, state_col):
                 },
                 upsert=True,
             )
-            log(f"[COPIED] ({idx}/{len(results)}) msg_id={new_msg.id} -> Channel")
+            log(f"[COPIED] ({idx}/{len(results)}) msg_id={new_msg.id} -> {dest_chat}")
             await asyncio.sleep(DELAY_SECONDS)
 
         except FloodWait as fw:
@@ -191,36 +227,42 @@ async def process_query(client: Client, query: str, sent_col, state_col):
 
 
 async def worker_loop():
-    try:
-        mongo_client = AsyncIOMotorClient(MONGO_URI, serverSelectionTimeoutMS=10000)
-        db = mongo_client[MONGO_DB]
-        sent_col = db["sent_files"]
-        state_col = db["worker_state"]
-        await sent_col.create_index("item_key", unique=True)
-        await sent_col.create_index("meta_key")
+    while True:
+        try:
+            mongo_client = AsyncIOMotorClient(MONGO_URI, serverSelectionTimeoutMS=10000)
+            db = mongo_client[MONGO_DB]
+            sent_col = db["sent_files"]
+            state_col = db["worker_state"]
+            await sent_col.create_index("item_key", unique=True)
+            await sent_col.create_index("meta_key")
 
-        queries = get_queries()
+            queries = get_queries()
 
-        async with app:
-            me = await app.get_me()
-            target_chat = await app.get_chat(TARGET_CHANNEL)
-            log(f"[START] User: {me.first_name} -> Channel: {target_chat.title} ({target_chat.id})")
+            async with app:
+                me = await app.get_me()
+                log(f"[START] Logged in as {me.first_name} (id={me.id})")
+                dest_chat = await resolve_destination_chat(app, TARGET_CHANNEL)
 
-            while True:
-                state = await state_col.find_one({"_id": "archiver_state"}) or {}
-                last_q = state.get("last_completed_query")
-                start_idx = (queries.index(last_q) + 1) % len(queries) if last_q in queries else 0
-                ordered = queries[start_idx:] + queries[:start_idx]
+                while True:
+                    state = await state_col.find_one({"_id": "archiver_state"}) or {}
+                    last_q = state.get("last_completed_query")
+                    start_idx = (queries.index(last_q) + 1) % len(queries) if last_q in queries else 0
+                    ordered = queries[start_idx:] + queries[:start_idx]
 
-                for q in ordered:
-                    await process_query(app, q, sent_col, state_col)
+                    for q in ordered:
+                        await process_query(app, q, dest_chat, sent_col, state_col)
 
-                if not LOOP_FOREVER:
-                    break
-                await asyncio.sleep(REST_BETWEEN_CYCLES)
+                    if not LOOP_FOREVER:
+                        break
+                    log(f"[SLEEP] Cycle complete. Sleeping {REST_BETWEEN_CYCLES}s...")
+                    await asyncio.sleep(REST_BETWEEN_CYCLES)
 
-    except Exception:
-        log("[FATAL] worker_loop crashed:\n" + traceback.format_exc())
+            mongo_client.close()
+            break
+
+        except Exception:
+            log("[ERROR] worker_loop caught error, retrying in 10s:\n" + traceback.format_exc())
+            await asyncio.sleep(10)
 
 
 async def start_http_server():
@@ -229,7 +271,14 @@ async def start_http_server():
     async def handle_client(reader, writer):
         try:
             await reader.read(1024)
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+            body = b"OK"
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Content-Length: 2\r\n"
+                b"Connection: close\r\n\r\n"
+                + body
+            )
             await writer.drain()
         except Exception:
             pass
@@ -256,4 +305,4 @@ if __name__ == "__main__":
     except Exception:
         log("[TOP-FATAL]\n" + traceback.format_exc())
         sys.exit(1)
-        
+    
