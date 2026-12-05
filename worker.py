@@ -33,11 +33,9 @@ def parse_target_channel(raw_val: str):
     elif val.startswith("http://t.me/"):
         val = val.replace("http://t.me/", "", 1).strip("/").split("/")[0]
 
-    # Agar numeric ID hai (jaise -1001234567890) toh int mein convert karein
     if re.fullmatch(r"-?\d+", val):
         return int(val)
 
-    # Agar @username ya username hai toh @ ke saath return karein
     clean_user = val.lstrip("@")
     return f"@{clean_user}" if clean_user else val
 
@@ -52,14 +50,16 @@ elif raw_bot.startswith("http://t.me/"):
 TARGET_BOT = raw_bot.lstrip("@").strip("/").split("/")[0]
 
 MONGO_DB = os.environ.get("MONGO_DB", "cinebot_archiver")
-DELAY_SECONDS = float(os.environ.get("DELAY_SECONDS", "3.0"))
+CURRENT_DELAY = float(os.environ.get("DELAY_SECONDS", "1.2"))
+MAX_DELAY = float(os.environ.get("MAX_DELAY_SECONDS", "6.0"))
 LOOP_FOREVER = os.environ.get("LOOP_FOREVER", "true").lower() == "true"
-REST_BETWEEN_CYCLES = int(os.environ.get("REST_BETWEEN_CYCLES", "1800"))
+REST_BETWEEN_CYCLES = int(os.environ.get("REST_BETWEEN_CYCLES", "300"))
 
 DEFAULT_QUERIES = [
-    "2026", "2025", "2024", "2023", "S01", "S02", "S03",
-    "Hindi", "English", "1080p", "720p", "480p",
-    "a", "e", "i", "o", "u", "s", "m", "p", "d", "k", "r", "t", "b", "c"
+    "2026", "2025", "2024", "2023", "S01", "S02", "S03", "S04", "S05",
+    "Hindi", "English", "Dual", "1080p", "720p", "480p", "WEB-DL", "HDRip",
+    "a", "e", "i", "o", "u", "s", "m", "p", "d", "k", "r", "t", "b", "c",
+    "g", "h", "l", "n", "v", "w", "y", "z"
 ]
 
 
@@ -106,16 +106,21 @@ app = Client(
 )
 
 
+def bump_delay_on_floodwait():
+    global CURRENT_DELAY
+    CURRENT_DELAY = min(MAX_DELAY, round(CURRENT_DELAY + 0.5, 2))
+    log(f"[SPEED] Adjusted DELAY_SECONDS -> {CURRENT_DELAY}s")
+
+
 async def resolve_destination_chat(client: Client, target):
-    """Dialogs se peer cache load karke target chat ID/username resolve karta hai."""
     try:
-        async for _ in client.get_dialogs():
+        async for _ in asyncio.wait_for(client.get_dialogs(), timeout=30):
             pass
     except Exception as e:
         log(f"[WARN] get_dialogs issue: {repr(e)}")
 
     try:
-        chat = await client.get_chat(target)
+        chat = await asyncio.wait_for(client.get_chat(target), timeout=20)
         log(f"[TARGET] Resolved -> {getattr(chat, 'title', '') or target} ({getattr(chat, 'id', target)})")
         return getattr(chat, "id", target)
     except Exception as e:
@@ -126,14 +131,21 @@ async def resolve_destination_chat(client: Client, target):
 async def process_query(client: Client, query: str, dest_chat, sent_col, state_col):
     log(f"[QUERY] Searching '{query}' on @{TARGET_BOT}...")
     try:
-        inline_res = await client.get_inline_bot_results(TARGET_BOT, query=query)
+        inline_res = await asyncio.wait_for(
+            client.get_inline_bot_results(TARGET_BOT, query=query),
+            timeout=25,
+        )
+    except asyncio.TimeoutError:
+        log(f"[TIMEOUT] search ({query}) >25s, skipping query.")
+        return
     except FloodWait as fw:
-        log(f"[FLOODWAIT] search ({query}): {fw.value + 3}s")
-        await asyncio.sleep(fw.value + 3)
+        log(f"[FLOODWAIT] search ({query}): {fw.value + 2}s")
+        bump_delay_on_floodwait()
+        await asyncio.sleep(fw.value + 2)
         return
     except Exception as e:
         log(f"[ERROR] search ({query}): {repr(e)}")
-        await asyncio.sleep(3)
+        await asyncio.sleep(2)
         return
 
     results = getattr(inline_res, "results", None) or []
@@ -148,31 +160,54 @@ async def process_query(client: Client, query: str, dest_chat, sent_col, state_c
             continue
 
         last_saved_id = 0
-        async for m in client.get_chat_history("me", limit=1):
-            last_saved_id = m.id
-            break
+        try:
+            async def _get_last_id():
+                async for m in client.get_chat_history("me", limit=1):
+                    return m.id
+                return 0
+
+            last_saved_id = await asyncio.wait_for(_get_last_id(), timeout=15)
+        except Exception:
+            last_saved_id = 0
 
         try:
-            await client.send_inline_bot_result(
-                chat_id="me",
-                query_id=inline_res.query_id,
-                result_id=item.id,
+            await asyncio.wait_for(
+                client.send_inline_bot_result(
+                    chat_id="me",
+                    query_id=inline_res.query_id,
+                    result_id=item.id,
+                ),
+                timeout=25,
             )
+        except asyncio.TimeoutError:
+            log(f"[TIMEOUT] send_inline ({idx}) >25s, skipping item.")
+            continue
         except FloodWait as fw:
-            log(f"[FLOODWAIT] send_inline: {fw.value + 3}s")
-            await asyncio.sleep(fw.value + 3)
+            log(f"[FLOODWAIT] send_inline: {fw.value + 2}s")
+            bump_delay_on_floodwait()
+            await asyncio.sleep(fw.value + 2)
             continue
         except Exception as e:
             log(f"[ERROR] send_inline ({idx}): {repr(e)}")
-            await asyncio.sleep(2)
+            await asyncio.sleep(1.5)
             continue
 
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.5)
         new_msg = None
-        async for m in client.get_chat_history("me", limit=3):
-            if m.id > last_saved_id:
-                new_msg = m
-                break
+        try:
+            async def _fetch_latest():
+                async for m in client.get_chat_history("me", limit=3):
+                    if m.id > last_saved_id:
+                        return m
+                return None
+
+            new_msg = await asyncio.wait_for(_fetch_latest(), timeout=20)
+        except asyncio.TimeoutError:
+            log(f"[TIMEOUT] get_chat_history ({idx}) >20s, skipping item.")
+            continue
+        except Exception as e:
+            log(f"[ERROR] get_chat_history ({idx}): {repr(e)}")
+            continue
 
         if not new_msg:
             log(f"[WARN] ({idx}/{len(results)}) Saved Messages mein naya message nahi mila.")
@@ -190,10 +225,13 @@ async def process_query(client: Client, query: str, dest_chat, sent_col, state_c
             continue
 
         try:
-            await client.copy_message(
-                chat_id=dest_chat,
-                from_chat_id="me",
-                message_id=new_msg.id,
+            await asyncio.wait_for(
+                client.copy_message(
+                    chat_id=dest_chat,
+                    from_chat_id="me",
+                    message_id=new_msg.id,
+                ),
+                timeout=30,
             )
 
             await sent_col.update_one(
@@ -210,14 +248,18 @@ async def process_query(client: Client, query: str, dest_chat, sent_col, state_c
                 upsert=True,
             )
             log(f"[COPIED] ({idx}/{len(results)}) msg_id={new_msg.id} -> {dest_chat}")
-            await asyncio.sleep(DELAY_SECONDS)
+            await asyncio.sleep(CURRENT_DELAY)
 
+        except asyncio.TimeoutError:
+            log(f"[TIMEOUT] copy_message ({idx}) >30s, skipping item.")
+            continue
         except FloodWait as fw:
-            log(f"[FLOODWAIT] copy_message: {fw.value + 4}s")
-            await asyncio.sleep(fw.value + 4)
+            log(f"[FLOODWAIT] copy_message: {fw.value + 3}s")
+            bump_delay_on_floodwait()
+            await asyncio.sleep(fw.value + 3)
         except Exception as e:
             log(f"[ERROR] copy_message: {repr(e)}")
-            await asyncio.sleep(2)
+            await asyncio.sleep(1.5)
 
     await state_col.update_one(
         {"_id": "archiver_state"},
@@ -240,7 +282,7 @@ async def worker_loop():
 
             async with app:
                 me = await app.get_me()
-                log(f"[START] Logged in as {me.first_name} (id={me.id})")
+                log(f"[START] Logged in as {me.first_name} (id={me.id}) | delay={CURRENT_DELAY}s")
                 dest_chat = await resolve_destination_chat(app, TARGET_CHANNEL)
 
                 while True:
@@ -263,6 +305,26 @@ async def worker_loop():
         except Exception:
             log("[ERROR] worker_loop caught error, retrying in 10s:\n" + traceback.format_exc())
             await asyncio.sleep(10)
+
+
+async def keep_alive_loop():
+    url = os.environ.get("RENDER_EXTERNAL_URL", "https://cinebot-cloner.onrender.com").strip()
+    if not url:
+        return
+    await asyncio.sleep(30)
+    while True:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "python",
+                "-c",
+                f"import urllib.request; urllib.request.urlopen({url!r}, timeout=10).read()",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=15)
+        except Exception:
+            pass
+        await asyncio.sleep(600)
 
 
 async def start_http_server():
@@ -296,7 +358,7 @@ async def start_http_server():
 
 
 async def main():
-    await asyncio.gather(start_http_server(), worker_loop())
+    await asyncio.gather(start_http_server(), worker_loop(), keep_alive_loop())
 
 
 if __name__ == "__main__":
@@ -305,4 +367,4 @@ if __name__ == "__main__":
     except Exception:
         log("[TOP-FATAL]\n" + traceback.format_exc())
         sys.exit(1)
-    
+        
