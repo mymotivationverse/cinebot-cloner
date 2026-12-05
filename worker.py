@@ -112,7 +112,6 @@ async def process_query(client: Client, query: str, sent_col, state_col):
                 chat_id="me",
                 query_id=inline_res.query_id,
                 result_id=item.id,
-                hide_via=True,
             )
         except FloodWait as fw:
             print(f"[FLOODWAIT] send_inline_bot_result: sleeping {fw.value + 3}s")
