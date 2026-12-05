@@ -50,7 +50,7 @@ elif raw_bot.startswith("http://t.me/"):
 TARGET_BOT = raw_bot.lstrip("@").strip("/").split("/")[0]
 
 MONGO_DB = os.environ.get("MONGO_DB", "cinebot_archiver")
-CURRENT_DELAY = float(os.environ.get("DELAY_SECONDS", "1.2"))
+CURRENT_DELAY = float(os.environ.get("DELAY_SECONDS", "2.0"))
 MAX_DELAY = float(os.environ.get("MAX_DELAY_SECONDS", "6.0"))
 LOOP_FOREVER = os.environ.get("LOOP_FOREVER", "true").lower() == "true"
 REST_BETWEEN_CYCLES = int(os.environ.get("REST_BETWEEN_CYCLES", "300"))
@@ -112,17 +112,27 @@ def bump_delay_on_floodwait():
     log(f"[SPEED] Adjusted DELAY_SECONDS -> {CURRENT_DELAY}s")
 
 
+async def _load_all_dialogs(client: Client) -> int:
+    count = 0
+    async for _ in client.get_dialogs():
+        count += 1
+    return count
+
+
 async def resolve_destination_chat(client: Client, target):
     try:
-        async for _ in asyncio.wait_for(client.get_dialogs(), timeout=30):
-            pass
+        total = await asyncio.wait_for(_load_all_dialogs(client), timeout=45)
+        log(f"[PEERS] Loaded {total} dialogs into cache.")
+    except asyncio.TimeoutError:
+        log("[WARN] _load_all_dialogs timed out after 45s.")
     except Exception as e:
         log(f"[WARN] get_dialogs issue: {repr(e)}")
 
     try:
         chat = await asyncio.wait_for(client.get_chat(target), timeout=20)
-        log(f"[TARGET] Resolved -> {getattr(chat, 'title', '') or target} ({getattr(chat, 'id', target)})")
-        return getattr(chat, "id", target)
+        resolved_id = getattr(chat, "id", target)
+        log(f"[TARGET] Resolved -> {getattr(chat, 'title', '') or target} ({resolved_id})")
+        return resolved_id
     except Exception as e:
         log(f"[WARN] get_chat({target}) issue: {repr(e)} — will try copy_message directly.")
         return target
@@ -192,7 +202,7 @@ async def process_query(client: Client, query: str, dest_chat, sent_col, state_c
             await asyncio.sleep(1.5)
             continue
 
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.8)
         new_msg = None
         try:
             async def _fetch_latest():
@@ -367,4 +377,4 @@ if __name__ == "__main__":
     except Exception:
         log("[TOP-FATAL]\n" + traceback.format_exc())
         sys.exit(1)
-        
+    
