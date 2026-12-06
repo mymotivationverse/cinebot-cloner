@@ -1,8 +1,12 @@
 import os
 import re
 import sys
+import csv
+import gzip
+import io
 import asyncio
 import traceback
+import urllib.request
 from datetime import datetime, timezone
 
 try:
@@ -55,6 +59,13 @@ MAX_DELAY = float(os.environ.get("MAX_DELAY_SECONDS", "6.0"))
 LOOP_FOREVER = os.environ.get("LOOP_FOREVER", "true").lower() == "true"
 REST_BETWEEN_CYCLES = int(os.environ.get("REST_BETWEEN_CYCLES", "300"))
 
+IMDB_ENABLED = os.environ.get("IMDB_QUERIES_ENABLED", "true").lower() == "true"
+IMDB_MAX_QUERIES = int(os.environ.get("IMDB_MAX_QUERIES", "0"))  # 0 = all titles from IMDb dataset
+IMDB_BASICS_URL = os.environ.get(
+    "IMDB_BASICS_URL",
+    "https://datasets.imdbws.com/title.basics.tsv.gz",
+).strip()
+
 DEFAULT_QUERIES = [
     "2026", "2025", "2024", "2023", "S01", "S02", "S03", "S04", "S05",
     "Hindi", "English", "Dual", "1080p", "720p", "480p", "WEB-DL", "HDRip",
@@ -79,11 +90,9 @@ def _build_10k_queries() -> list[str]:
 
     alphabet = "abcdefghijklmnopqrstuvwxyz"
 
-    # 1. Single letters (26)
     for c1 in alphabet:
         add(c1)
 
-    # 2. All 2-letter combinations: aa .. zz (676)
     two_letters = []
     for c1 in alphabet:
         for c2 in alphabet:
@@ -91,12 +100,9 @@ def _build_10k_queries() -> list[str]:
             two_letters.append(pair)
             add(pair)
 
-    # 3. Years 1950..2027 (78)
-    years = [str(y) for y in range(2027, 1949, -1)]
-    for y in years:
-        add(y)
+    for y in range(2027, 1949, -1):
+        add(str(y))
 
-    # 4. Seasons & Episodes (S01..S30, E01..E50, S01E01..S10E20)
     for s in range(1, 31):
         add(f"S{s:02d}")
         add(f"Season {s}")
@@ -107,7 +113,6 @@ def _build_10k_queries() -> list[str]:
         for e in range(1, 21):
             add(f"S{s:02d}E{e:02d}")
 
-    # 5. Languages, qualities & common cinema words
     base_words = [
         "hindi", "english", "tamil", "telugu", "malayalam", "kannada", "punjabi",
         "bhojpuri", "bengali", "marathi", "gujarati", "korean", "japanese", "anime",
@@ -130,7 +135,6 @@ def _build_10k_queries() -> list[str]:
     for w in base_words:
         add(w)
 
-    # 6. 2-letter + tag/year/word pairs (7,000+ queries)
     top_suffixes = [
         "2026", "2025", "2024", "2023", "2022", "2021", "2020", "2019", "2018",
         "hindi", "tamil", "telugu", "malayalam", "1080p", "720p", "480p",
@@ -144,7 +148,6 @@ def _build_10k_queries() -> list[str]:
         if len(queries) >= 10500:
             break
 
-    # 7. 3-letter combinations (aaa .. zzz) up to 12,000+ total queries
     for c1 in alphabet:
         for c2 in alphabet:
             for c3 in alphabet:
@@ -162,7 +165,79 @@ def _build_10k_queries() -> list[str]:
 AUTO_10K_QUERIES = _build_10k_queries()
 
 
-def get_queries() -> list[str]:
+def _iter_all_imdb_titles_sync(max_titles: int = 0):
+    """
+    IMDb title.basics.tsv.gz ke saare titles stream karke yield karta hai
+    (memory-safe generator taaki poora dataset ek saath RAM mein na bhare).
+    """
+    req = urllib.request.Request(
+        IMDB_BASICS_URL,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    prev_norm = None
+    yielded = 0
+
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        with gzip.GzipFile(fileobj=resp) as gz:
+            text_stream = io.TextIOWrapper(gz, encoding="utf-8", errors="ignore", newline="")
+            reader = csv.DictReader(text_stream, delimiter="\t")
+
+            for row in reader:
+                raw_title = (row.get("primaryTitle") or "").strip()
+                if not raw_title or len(raw_title) < 2 or len(raw_title) > 100:
+                    continue
+
+                clean_title = re.sub(r"\s+", " ", raw_title).strip()
+                norm = clean_title.lower()
+                if norm in {"\\n", "n/a"} or norm == prev_norm:
+                    continue
+
+                prev_norm = norm
+                yield clean_title
+                yielded += 1
+
+                if max_titles > 0 and yielded >= max_titles:
+                    break
+
+
+async def stream_imdb_queries(client: Client, dest_chat, sent_col, state_col) -> int:
+    """IMDb ke saare titles par directly stream karte hue process_query chalata hai."""
+    log("[IMDB] Streaming ALL titles from IMDb dataset...")
+    loop = asyncio.get_running_loop()
+    count = 0
+
+    def _next_batch(batch_size: int = 250):
+        batch = []
+        for t in _iter_all_imdb_titles_sync(IMDB_MAX_QUERIES):
+            batch.append(t)
+            if len(batch) >= batch_size:
+                break
+        return batch
+
+    gen = _iter_all_imdb_titles_sync(IMDB_MAX_QUERIES)
+
+    def _pull_chunk(size: int = 250):
+        out = []
+        for _ in range(size):
+            try:
+                out.append(next(gen))
+            except StopIteration:
+                break
+        return out
+
+    while True:
+        chunk = await loop.run_in_executor(None, _pull_chunk, 250)
+        if not chunk:
+            break
+        for q in chunk:
+            await process_query(client, q, dest_chat, sent_col, state_col)
+            count += 1
+
+    log(f"[IMDB] Finished streaming {count} IMDb titles.")
+    return count
+
+
+async def get_queries() -> list[str]:
     custom = os.environ.get("SEARCH_QUERIES", "").strip()
     if custom:
         items = [x.strip() for x in custom.split(",") if x.strip()]
@@ -387,8 +462,7 @@ async def worker_loop():
             await sent_col.create_index("item_key", unique=True)
             await sent_col.create_index("meta_key")
 
-            queries = get_queries()
-            log(f"[QUERIES] Total active queries loaded: {len(queries)}")
+            queries = await get_queries()
 
             async with app:
                 me = await app.get_me()
@@ -396,13 +470,25 @@ async def worker_loop():
                 dest_chat = await resolve_destination_chat(app, TARGET_CHANNEL)
 
                 while True:
-                    state = await state_col.find_one({"_id": "archiver_state"}) or {}
-                    last_q = state.get("last_completed_query")
-                    start_idx = (queries.index(last_q) + 1) % len(queries) if last_q in queries else 0
-                    ordered = queries[start_idx:] + queries[:start_idx]
+                    if IMDB_ENABLED and not os.environ.get("SEARCH_QUERIES", "").strip():
+                        try:
+                            streamed = await stream_imdb_queries(app, dest_chat, sent_col, state_col)
+                            if streamed == 0:
+                                log("[IMDB] 0 titles streamed; running fallback queries.")
+                                for q in queries:
+                                    await process_query(app, q, dest_chat, sent_col, state_col)
+                        except Exception as e:
+                            log(f"[IMDB] Stream error ({repr(e)}); running fallback queries.")
+                            for q in queries:
+                                await process_query(app, q, dest_chat, sent_col, state_col)
+                    else:
+                        state = await state_col.find_one({"_id": "archiver_state"}) or {}
+                        last_q = state.get("last_completed_query")
+                        start_idx = (queries.index(last_q) + 1) % len(queries) if last_q in queries else 0
+                        ordered = queries[start_idx:] + queries[:start_idx]
 
-                    for q in ordered:
-                        await process_query(app, q, dest_chat, sent_col, state_col)
+                        for q in ordered:
+                            await process_query(app, q, dest_chat, sent_col, state_col)
 
                     if not LOOP_FOREVER:
                         break
@@ -477,4 +563,4 @@ if __name__ == "__main__":
     except Exception:
         log("[TOP-FATAL]\n" + traceback.format_exc())
         sys.exit(1)
-                                                       
+            
