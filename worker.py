@@ -63,13 +63,112 @@ DEFAULT_QUERIES = [
 ]
 
 
+def _build_10k_queries() -> list[str]:
+    """Bina external env size limit ke 10,000+ unique search queries generate karta hai."""
+    queries: list[str] = []
+    seen: set[str] = set()
+
+    def add(q: str):
+        item = q.strip()
+        if item and item not in seen:
+            seen.add(item)
+            queries.append(item)
+
+    for q in DEFAULT_QUERIES:
+        add(q)
+
+    alphabet = "abcdefghijklmnopqrstuvwxyz"
+
+    # 1. Single letters (26)
+    for c1 in alphabet:
+        add(c1)
+
+    # 2. All 2-letter combinations: aa .. zz (676)
+    two_letters = []
+    for c1 in alphabet:
+        for c2 in alphabet:
+            pair = f"{c1}{c2}"
+            two_letters.append(pair)
+            add(pair)
+
+    # 3. Years 1950..2027 (78)
+    years = [str(y) for y in range(2027, 1949, -1)]
+    for y in years:
+        add(y)
+
+    # 4. Seasons & Episodes (S01..S30, E01..E50, S01E01..S10E20)
+    for s in range(1, 31):
+        add(f"S{s:02d}")
+        add(f"Season {s}")
+    for e in range(1, 51):
+        add(f"E{e:02d}")
+        add(f"Episode {e}")
+    for s in range(1, 11):
+        for e in range(1, 21):
+            add(f"S{s:02d}E{e:02d}")
+
+    # 5. Languages, qualities & common cinema words
+    base_words = [
+        "hindi", "english", "tamil", "telugu", "malayalam", "kannada", "punjabi",
+        "bhojpuri", "bengali", "marathi", "gujarati", "korean", "japanese", "anime",
+        "dual", "multi", "dubbed", "esub", "1080p", "720p", "480p", "2160p", "4k",
+        "web-dl", "webdl", "webrip", "hdrip", "dvdrip", "brrip", "bluray", "remux",
+        "hdtc", "hdcam", "camrip", "predvd", "x264", "x265", "hevc", "avc", "aac",
+        "movie", "film", "series", "web series", "part", "chapter", "vol", "complete",
+        "the", "and", "of", "in", "to", "for", "with", "on", "at", "from", "by",
+        "love", "war", "king", "queen", "don", "dead", "dark", "night", "day",
+        "man", "girl", "boy", "life", "time", "world", "city", "house", "secret",
+        "blood", "fire", "shadow", "ghost", "killer", "police", "agent", "mission",
+        "khan", "kumar", "singh", "sharma", "kapoor", "verma", "rao", "reddy",
+        "raj", "dev", "vir", "veer", "arjun", "karan", "kabir", "rohan", "rahul",
+        "vikram", "aditya", "tiger", "lion", "dragon", "wolf", "eagle", "cobra",
+        "avengers", "batman", "superman", "spider", "iron", "thor", "hulk", "john",
+        "pathaan", "jawan", "dunki", "animal", "kgf", "rrr", "pushpa", "salaar", "kalki",
+        "mumbai", "delhi", "kolkata", "chennai", "hyderabad", "bangalore", "jaipur",
+        "london", "paris", "tokyo", "seoul", "new york", "dubai", "goa", "kerala",
+    ]
+    for w in base_words:
+        add(w)
+
+    # 6. 2-letter + tag/year/word pairs (7,000+ queries)
+    top_suffixes = [
+        "2026", "2025", "2024", "2023", "2022", "2021", "2020", "2019", "2018",
+        "hindi", "tamil", "telugu", "malayalam", "1080p", "720p", "480p",
+        "webdl", "hdrip", "bluray", "camrip", "s01", "s02", "movie", "series",
+    ]
+    for pair in two_letters:
+        for suf in top_suffixes:
+            add(f"{pair} {suf}")
+            if len(queries) >= 10500:
+                break
+        if len(queries) >= 10500:
+            break
+
+    # 7. 3-letter combinations (aaa .. zzz) up to 12,000+ total queries
+    for c1 in alphabet:
+        for c2 in alphabet:
+            for c3 in alphabet:
+                add(f"{c1}{c2}{c3}")
+                if len(queries) >= 12500:
+                    break
+            if len(queries) >= 12500:
+                break
+        if len(queries) >= 12500:
+            break
+
+    return queries
+
+
+AUTO_10K_QUERIES = _build_10k_queries()
+
+
 def get_queries() -> list[str]:
     custom = os.environ.get("SEARCH_QUERIES", "").strip()
     if custom:
         items = [x.strip() for x in custom.split(",") if x.strip()]
         if items:
             return items
-    return DEFAULT_QUERIES
+    return AUTO_10K_QUERIES
 
 
 def normalize_text(value: str) -> str:
@@ -289,6 +388,7 @@ async def worker_loop():
             await sent_col.create_index("meta_key")
 
             queries = get_queries()
+            log(f"[QUERIES] Total active queries loaded: {len(queries)}")
 
             async with app:
                 me = await app.get_me()
@@ -377,4 +477,4 @@ if __name__ == "__main__":
     except Exception:
         log("[TOP-FATAL]\n" + traceback.format_exc())
         sys.exit(1)
-    
+                                                       
