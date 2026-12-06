@@ -316,7 +316,7 @@ def normalize_text(value: str) -> str:
 def build_pre_key(item) -> str:
     title = normalize_text(getattr(item, "title", "") or "")
     desc = normalize_text(getattr(item, "description", "") or "")
-    if title or desc:
+    if title and desc and len(desc) >= 15:
         return f"meta:{title}|{desc}"
     return f"inline_id:{getattr(item, 'id', '')}"
 
@@ -627,3 +627,4 @@ if __name__ == "__main__":
     except Exception:
         log("[TOP-FATAL]\n" + traceback.format_exc())
         sys.exit(1)
+    
