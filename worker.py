@@ -60,11 +60,16 @@ LOOP_FOREVER = os.environ.get("LOOP_FOREVER", "true").lower() == "true"
 REST_BETWEEN_CYCLES = int(os.environ.get("REST_BETWEEN_CYCLES", "300"))
 
 IMDB_ENABLED = os.environ.get("IMDB_QUERIES_ENABLED", "true").lower() == "true"
-IMDB_MAX_QUERIES = int(os.environ.get("IMDB_MAX_QUERIES", "0"))  # 0 = all titles from IMDb dataset
+IMDB_MAX_QUERIES = int(os.environ.get("IMDB_MAX_QUERIES", "0"))  # 0 = all matching titles
+IMDB_MIN_YEAR = int(os.environ.get("IMDB_MIN_YEAR", "1990"))
 IMDB_BASICS_URL = os.environ.get(
     "IMDB_BASICS_URL",
     "https://datasets.imdbws.com/title.basics.tsv.gz",
 ).strip()
+
+SERIES_EXPAND_ENABLED = os.environ.get("SERIES_EXPAND_ENABLED", "true").lower() == "true"
+SERIES_MAX_SEASONS = int(os.environ.get("SERIES_MAX_SEASONS", "4"))
+SERIES_MAX_EPISODES = int(os.environ.get("SERIES_MAX_EPISODES", "8"))
 
 DEFAULT_QUERIES = [
     "2026", "2025", "2024", "2023", "S01", "S02", "S03", "S04", "S05",
@@ -165,10 +170,41 @@ def _build_10k_queries() -> list[str]:
 AUTO_10K_QUERIES = _build_10k_queries()
 
 
+def _expand_series_queries(title: str, is_series: bool) -> list[str]:
+    """
+    Kisi series ya season-oriented query ke liye alag-alag season/episode
+    queries banata hai taaki 10-result limit ke bawajood zyada episodes mil sakein.
+    """
+    if not SERIES_EXPAND_ENABLED:
+        return []
+
+    lower_t = title.lower()
+    has_season_tag = bool(re.search(r"\b(s\d{1,2}|season\s*\d{1,2})\b", lower_t))
+    if not is_series and not has_season_tag:
+        return []
+
+    base_title = re.sub(r"\b(s\d{1,2}(e\d{1,2})?|season\s*\d{1,2})\b", "", title, flags=re.IGNORECASE).strip()
+    base_title = re.sub(r"\s+", " ", base_title)
+    if not base_title or len(base_title) > 55:
+        return []
+
+    expanded: list[str] = []
+    seasons = max(1, min(SERIES_MAX_SEASONS, 10))
+    episodes = max(1, min(SERIES_MAX_EPISODES, 20))
+
+    for s in range(1, seasons + 1):
+        s_tag = f"S{s:02d}"
+        expanded.append(f"{base_title} {s_tag}")
+        for e in range(1, episodes + 1):
+            expanded.append(f"{base_title} {s_tag}E{e:02d}")
+
+    return expanded
+
+
 def _iter_all_imdb_titles_sync(max_titles: int = 0):
     """
-    IMDb title.basics.tsv.gz ke saare titles stream karke yield karta hai
-    (memory-safe generator taaki poora dataset ek saath RAM mein na bhare).
+    IMDb title.basics.tsv.gz se movies aur series stream karta hai
+    (1890s ke silent shorts aur episodes skip karke).
     """
     req = urllib.request.Request(
         IMDB_BASICS_URL,
@@ -176,6 +212,8 @@ def _iter_all_imdb_titles_sync(max_titles: int = 0):
     )
     prev_norm = None
     yielded = 0
+    allowed_types = {"movie", "tvSeries", "tvMovie", "tvMiniSeries"}
+    series_types = {"tvSeries", "tvMiniSeries"}
 
     with urllib.request.urlopen(req, timeout=60) as resp:
         with gzip.GzipFile(fileobj=resp) as gz:
@@ -183,8 +221,18 @@ def _iter_all_imdb_titles_sync(max_titles: int = 0):
             reader = csv.DictReader(text_stream, delimiter="\t")
 
             for row in reader:
+                t_type = (row.get("titleType") or "").strip()
+                if t_type not in allowed_types:
+                    continue
+                if (row.get("isAdult") or "0").strip() == "1":
+                    continue
+
+                year_str = (row.get("startYear") or "").strip()
+                if not year_str.isdigit() or int(year_str) < IMDB_MIN_YEAR:
+                    continue
+
                 raw_title = (row.get("primaryTitle") or "").strip()
-                if not raw_title or len(raw_title) < 2 or len(raw_title) > 100:
+                if not raw_title or len(raw_title) < 2 or len(raw_title) > 80:
                     continue
 
                 clean_title = re.sub(r"\s+", " ", raw_title).strip()
@@ -193,27 +241,30 @@ def _iter_all_imdb_titles_sync(max_titles: int = 0):
                     continue
 
                 prev_norm = norm
+                is_series = t_type in series_types
                 yield clean_title
                 yielded += 1
+                if max_titles > 0 and yielded >= max_titles:
+                    break
+
+                for sub_q in _expand_series_queries(clean_title, is_series):
+                    sub_norm = sub_q.lower()
+                    if sub_norm != prev_norm:
+                        prev_norm = sub_norm
+                        yield sub_q
+                        yielded += 1
+                        if max_titles > 0 and yielded >= max_titles:
+                            break
 
                 if max_titles > 0 and yielded >= max_titles:
                     break
 
 
 async def stream_imdb_queries(client: Client, dest_chat, sent_col, state_col) -> int:
-    """IMDb ke saare titles par directly stream karte hue process_query chalata hai."""
-    log("[IMDB] Streaming ALL titles from IMDb dataset...")
+    """IMDb ke filtered titles aur expanded series/episode queries stream karta hai."""
+    log(f"[IMDB] Streaming titles (min_year={IMDB_MIN_YEAR}, series_expand={SERIES_EXPAND_ENABLED})...")
     loop = asyncio.get_running_loop()
     count = 0
-
-    def _next_batch(batch_size: int = 250):
-        batch = []
-        for t in _iter_all_imdb_titles_sync(IMDB_MAX_QUERIES):
-            batch.append(t)
-            if len(batch) >= batch_size:
-                break
-        return batch
-
     gen = _iter_all_imdb_titles_sync(IMDB_MAX_QUERIES)
 
     def _pull_chunk(size: int = 250):
@@ -233,7 +284,7 @@ async def stream_imdb_queries(client: Client, dest_chat, sent_col, state_col) ->
             await process_query(client, q, dest_chat, sent_col, state_col)
             count += 1
 
-    log(f"[IMDB] Finished streaming {count} IMDb titles.")
+    log(f"[IMDB] Finished streaming {count} IMDb queries.")
     return count
 
 
@@ -241,8 +292,20 @@ async def get_queries() -> list[str]:
     custom = os.environ.get("SEARCH_QUERIES", "").strip()
     if custom:
         items = [x.strip() for x in custom.split(",") if x.strip()]
-        if items:
-            return items
+        expanded_items: list[str] = []
+        seen: set[str] = set()
+        for it in items:
+            k = it.lower()
+            if k not in seen:
+                seen.add(k)
+                expanded_items.append(it)
+            for sub_q in _expand_series_queries(it, is_series=False):
+                sk = sub_q.lower()
+                if sk not in seen:
+                    seen.add(sk)
+                    expanded_items.append(sub_q)
+        if expanded_items:
+            return expanded_items
     return AUTO_10K_QUERIES
 
 
@@ -335,6 +398,7 @@ async def process_query(client: Client, query: str, dest_chat, sent_col, state_c
     results = getattr(inline_res, "results", None) or []
     log(f"[INFO] '{query}' -> {len(results)} results")
     if not results:
+        await asyncio.sleep(0.35)
         return
 
     for idx, item in enumerate(results, start=1):
@@ -563,4 +627,3 @@ if __name__ == "__main__":
     except Exception:
         log("[TOP-FATAL]\n" + traceback.format_exc())
         sys.exit(1)
-            
