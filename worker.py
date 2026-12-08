@@ -58,6 +58,7 @@ CURRENT_DELAY = float(os.environ.get("DELAY_SECONDS", "2.0"))
 MAX_DELAY = float(os.environ.get("MAX_DELAY_SECONDS", "6.0"))
 LOOP_FOREVER = os.environ.get("LOOP_FOREVER", "true").lower() == "true"
 REST_BETWEEN_CYCLES = int(os.environ.get("REST_BETWEEN_CYCLES", "300"))
+MAX_INLINE_PAGES = int(os.environ.get("MAX_INLINE_PAGES", "8"))
 
 IMDB_ENABLED = os.environ.get("IMDB_QUERIES_ENABLED", "true").lower() == "true"
 IMDB_MAX_QUERIES = int(os.environ.get("IMDB_MAX_QUERIES", "0"))  # 0 = all matching titles
@@ -173,7 +174,7 @@ AUTO_10K_QUERIES = _build_10k_queries()
 def _expand_series_queries(title: str, is_series: bool) -> list[str]:
     """
     Kisi series ya season-oriented query ke liye alag-alag season/episode
-    queries banata hai taaki 10-result limit ke bawajood zyada episodes mil sakein.
+    queries banata hai taaki zyada episodes mil sakein.
     """
     if not SERIES_EXPAND_ENABLED:
         return []
@@ -375,36 +376,16 @@ async def resolve_destination_chat(client: Client, target):
         return target
 
 
-async def process_query(client: Client, query: str, dest_chat, sent_col, state_col):
-    log(f"[QUERY] Searching '{query}' on @{TARGET_BOT}...")
-    try:
-        inline_res = await asyncio.wait_for(
-            client.get_inline_bot_results(TARGET_BOT, query=query),
-            timeout=25,
-        )
-    except asyncio.TimeoutError:
-        log(f"[TIMEOUT] search ({query}) >25s, skipping query.")
-        return
-    except FloodWait as fw:
-        log(f"[FLOODWAIT] search ({query}): {fw.value + 2}s")
-        bump_delay_on_floodwait()
-        await asyncio.sleep(fw.value + 2)
-        return
-    except Exception as e:
-        log(f"[ERROR] search ({query}): {repr(e)}")
-        await asyncio.sleep(2)
-        return
-
+async def _process_single_result_page(client: Client, inline_res, query: str, dest_chat, sent_col, page_no: int):
     results = getattr(inline_res, "results", None) or []
-    log(f"[INFO] '{query}' -> {len(results)} results")
+    log(f"[INFO] '{query}' (page {page_no}) -> {len(results)} results")
     if not results:
-        await asyncio.sleep(0.35)
-        return
+        return False
 
     for idx, item in enumerate(results, start=1):
         pre_key = build_pre_key(item)
         if pre_key.startswith("meta:") and await sent_col.find_one({"meta_key": pre_key}):
-            log(f"[SKIP-PRE] ({idx}/{len(results)}) {pre_key[:65]}")
+            log(f"[SKIP-PRE] p{page_no} ({idx}/{len(results)}) {pre_key[:65]}")
             continue
 
         last_saved_id = 0
@@ -428,7 +409,7 @@ async def process_query(client: Client, query: str, dest_chat, sent_col, state_c
                 timeout=25,
             )
         except asyncio.TimeoutError:
-            log(f"[TIMEOUT] send_inline ({idx}) >25s, skipping item.")
+            log(f"[TIMEOUT] send_inline p{page_no} ({idx}) >25s, skipping item.")
             continue
         except FloodWait as fw:
             log(f"[FLOODWAIT] send_inline: {fw.value + 2}s")
@@ -436,7 +417,7 @@ async def process_query(client: Client, query: str, dest_chat, sent_col, state_c
             await asyncio.sleep(fw.value + 2)
             continue
         except Exception as e:
-            log(f"[ERROR] send_inline ({idx}): {repr(e)}")
+            log(f"[ERROR] send_inline p{page_no} ({idx}): {repr(e)}")
             await asyncio.sleep(1.5)
             continue
 
@@ -451,14 +432,14 @@ async def process_query(client: Client, query: str, dest_chat, sent_col, state_c
 
             new_msg = await asyncio.wait_for(_fetch_latest(), timeout=20)
         except asyncio.TimeoutError:
-            log(f"[TIMEOUT] get_chat_history ({idx}) >20s, skipping item.")
+            log(f"[TIMEOUT] get_chat_history p{page_no} ({idx}) >20s, skipping item.")
             continue
         except Exception as e:
-            log(f"[ERROR] get_chat_history ({idx}): {repr(e)}")
+            log(f"[ERROR] get_chat_history p{page_no} ({idx}): {repr(e)}")
             continue
 
         if not new_msg:
-            log(f"[WARN] ({idx}/{len(results)}) Saved Messages mein naya message nahi mila.")
+            log(f"[WARN] p{page_no} ({idx}/{len(results)}) Saved Messages mein naya message nahi mila.")
             continue
 
         final_key = build_final_key(item, new_msg)
@@ -495,11 +476,11 @@ async def process_query(client: Client, query: str, dest_chat, sent_col, state_c
                 },
                 upsert=True,
             )
-            log(f"[COPIED] ({idx}/{len(results)}) msg_id={new_msg.id} -> {dest_chat}")
+            log(f"[COPIED] p{page_no} ({idx}/{len(results)}) msg_id={new_msg.id} -> {dest_chat}")
             await asyncio.sleep(CURRENT_DELAY)
 
         except asyncio.TimeoutError:
-            log(f"[TIMEOUT] copy_message ({idx}) >30s, skipping item.")
+            log(f"[TIMEOUT] copy_message p{page_no} ({idx}) >30s, skipping item.")
             continue
         except FloodWait as fw:
             log(f"[FLOODWAIT] copy_message: {fw.value + 3}s")
@@ -508,6 +489,62 @@ async def process_query(client: Client, query: str, dest_chat, sent_col, state_c
         except Exception as e:
             log(f"[ERROR] copy_message: {repr(e)}")
             await asyncio.sleep(1.5)
+
+    return True
+
+
+async def process_query(client: Client, query: str, dest_chat, sent_col, state_col):
+    log(f"[QUERY] Searching '{query}' on @{TARGET_BOT}...")
+    offset = None
+    seen_offsets: set[str] = set()
+    max_pages = max(1, MAX_INLINE_PAGES)
+    any_results = False
+
+    for page_no in range(1, max_pages + 1):
+        try:
+            if offset is None:
+                inline_res = await asyncio.wait_for(
+                    client.get_inline_bot_results(TARGET_BOT, query=query),
+                    timeout=25,
+                )
+            else:
+                inline_res = await asyncio.wait_for(
+                    client.get_inline_bot_results(TARGET_BOT, query=query, offset=offset),
+                    timeout=25,
+                )
+        except asyncio.TimeoutError:
+            log(f"[TIMEOUT] search ({query}, p{page_no}) >25s, moving to next query.")
+            break
+        except FloodWait as fw:
+            log(f"[FLOODWAIT] search ({query}, p{page_no}): {fw.value + 2}s")
+            bump_delay_on_floodwait()
+            await asyncio.sleep(fw.value + 2)
+            break
+        except Exception as e:
+            log(f"[ERROR] search ({query}, p{page_no}): {repr(e)}")
+            await asyncio.sleep(2)
+            break
+
+        has_items = await _process_single_result_page(
+            client, inline_res, query, dest_chat, sent_col, page_no
+        )
+        if has_items:
+            any_results = True
+        else:
+            break
+
+        next_off = getattr(inline_res, "next_offset", None)
+        if not next_off:
+            break
+        next_off_str = str(next_off)
+        if next_off_str in seen_offsets:
+            break
+        seen_offsets.add(next_off_str)
+        offset = next_off
+        await asyncio.sleep(0.4)
+
+    if not any_results:
+        await asyncio.sleep(0.35)
 
     await state_col.update_one(
         {"_id": "archiver_state"},
@@ -530,7 +567,7 @@ async def worker_loop():
 
             async with app:
                 me = await app.get_me()
-                log(f"[START] Logged in as {me.first_name} (id={me.id}) | delay={CURRENT_DELAY}s")
+                log(f"[START] Logged in as {me.first_name} (id={me.id}) | delay={CURRENT_DELAY}s | max_pages={MAX_INLINE_PAGES}")
                 dest_chat = await resolve_destination_chat(app, TARGET_CHANNEL)
 
                 while True:
@@ -627,4 +664,3 @@ if __name__ == "__main__":
     except Exception:
         log("[TOP-FATAL]\n" + traceback.format_exc())
         sys.exit(1)
-    
