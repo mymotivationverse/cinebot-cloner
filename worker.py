@@ -62,16 +62,10 @@ MAX_INLINE_PAGES = int(os.environ.get("MAX_INLINE_PAGES", "8"))
 
 IMDB_ENABLED = os.environ.get("IMDB_QUERIES_ENABLED", "true").lower() == "true"
 IMDB_MAX_QUERIES = int(os.environ.get("IMDB_MAX_QUERIES", "0"))  # 0 = all matching titles
-IMDB_MIN_YEAR = int(os.environ.get("IMDB_MIN_YEAR", "1995"))
-IMDB_MIN_VOTES = int(os.environ.get("IMDB_MIN_VOTES", "500"))
-IMDB_PRIORITIZE_POPULAR = os.environ.get("IMDB_PRIORITIZE_POPULAR", "true").lower() == "true"
+IMDB_MIN_YEAR = int(os.environ.get("IMDB_MIN_YEAR", "1990"))
 IMDB_BASICS_URL = os.environ.get(
     "IMDB_BASICS_URL",
     "https://datasets.imdbws.com/title.basics.tsv.gz",
-).strip()
-IMDB_RATINGS_URL = os.environ.get(
-    "IMDB_RATINGS_URL",
-    "https://datasets.imdbws.com/title.ratings.tsv.gz",
 ).strip()
 
 SERIES_EXPAND_ENABLED = os.environ.get("SERIES_EXPAND_ENABLED", "true").lower() == "true"
@@ -208,42 +202,11 @@ def _expand_series_queries(title: str, is_series: bool) -> list[str]:
     return expanded
 
 
-def _fetch_popular_tconsts_sync(min_votes: int = 500) -> dict[str, int]:
-    """IMDb title.ratings.tsv.gz se min_votes se zyada vote wale tconst -> votes map laata hai."""
-    popular: dict[str, int] = {}
-    if not IMDB_PRIORITIZE_POPULAR or not IMDB_RATINGS_URL:
-        return popular
-
-    req = urllib.request.Request(
-        IMDB_RATINGS_URL,
-        headers={"User-Agent": "Mozilla/5.0"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            with gzip.GzipFile(fileobj=resp) as gz:
-                text_stream = io.TextIOWrapper(gz, encoding="utf-8", errors="ignore", newline="")
-                reader = csv.DictReader(text_stream, delimiter="\t")
-                for row in reader:
-                    tconst = (row.get("tconst") or "").strip()
-                    votes_str = (row.get("numVotes") or "0").strip()
-                    if tconst and votes_str.isdigit():
-                        votes = int(votes_str)
-                        if votes >= min_votes:
-                            popular[tconst] = votes
-    except Exception as e:
-        log(f"[IMDB] Ratings lookup skipped ({repr(e)}), continuing with basics stream.")
-    return popular
-
-
 def _iter_all_imdb_titles_sync(max_titles: int = 0):
     """
-    IMDb title.ratings + title.basics se popular movies/series pehle aur baaki filtered
-    titles baad mein stream karta hai (1890s ke silent shorts skip karke).
+    IMDb title.basics.tsv.gz se movies aur series stream karta hai
+    (1890s ke silent shorts aur episodes skip karke).
     """
-    popular_votes = _fetch_popular_tconsts_sync(IMDB_MIN_VOTES)
-    if popular_votes:
-        log(f"[IMDB] Loaded {len(popular_votes)} popular titles (numVotes>={IMDB_MIN_VOTES}).")
-
     req = urllib.request.Request(
         IMDB_BASICS_URL,
         headers={"User-Agent": "Mozilla/5.0"},
@@ -252,9 +215,6 @@ def _iter_all_imdb_titles_sync(max_titles: int = 0):
     yielded = 0
     allowed_types = {"movie", "tvSeries", "tvMovie", "tvMiniSeries"}
     series_types = {"tvSeries", "tvMiniSeries"}
-
-    popular_items: list[tuple[int, str, bool]] = []
-    other_items: list[tuple[str, bool]] = []
 
     with urllib.request.urlopen(req, timeout=60) as resp:
         with gzip.GzipFile(fileobj=resp) as gz:
@@ -278,64 +238,34 @@ def _iter_all_imdb_titles_sync(max_titles: int = 0):
 
                 clean_title = re.sub(r"\s+", " ", raw_title).strip()
                 norm = clean_title.lower()
-                if norm in {"\\n", "n/a"}:
+                if norm in {"\\n", "n/a"} or norm == prev_norm:
                     continue
 
-                tconst = (row.get("tconst") or "").strip()
+                prev_norm = norm
                 is_series = t_type in series_types
-                if tconst in popular_votes:
-                    popular_items.append((popular_votes[tconst], clean_title, is_series))
-                else:
-                    other_items.append((clean_title, is_series))
-
-    popular_items.sort(key=lambda x: x[0], reverse=True)
-
-    for _, title, is_series in popular_items:
-        norm = title.lower()
-        if norm != prev_norm:
-            prev_norm = norm
-            yield title
-            yielded += 1
-            if max_titles > 0 and yielded >= max_titles:
-                return
-
-        for sub_q in _expand_series_queries(title, is_series):
-            sub_norm = sub_q.lower()
-            if sub_norm != prev_norm:
-                prev_norm = sub_norm
-                yield sub_q
+                yield clean_title
                 yielded += 1
                 if max_titles > 0 and yielded >= max_titles:
-                    return
+                    break
 
-    for title, is_series in other_items:
-        norm = title.lower()
-        if norm != prev_norm:
-            prev_norm = norm
-            yield title
-            yielded += 1
-            if max_titles > 0 and yielded >= max_titles:
-                return
+                for sub_q in _expand_series_queries(clean_title, is_series):
+                    sub_norm = sub_q.lower()
+                    if sub_norm != prev_norm:
+                        prev_norm = sub_norm
+                        yield sub_q
+                        yielded += 1
+                        if max_titles > 0 and yielded >= max_titles:
+                            break
 
-        for sub_q in _expand_series_queries(title, is_series):
-            sub_norm = sub_q.lower()
-            if sub_norm != prev_norm:
-                prev_norm = sub_norm
-                yield sub_q
-                yielded += 1
                 if max_titles > 0 and yielded >= max_titles:
-                    return
+                    break
 
 
 async def stream_imdb_queries(client: Client, dest_chat, sent_col, state_col) -> int:
-    """IMDb ke popular aur filtered titles stream karta hai aur MongoDB offset se resume karta hai."""
-    state = await state_col.find_one({"_id": "archiver_state"}) or {}
-    saved_offset = int(state.get("imdb_offset") or 0)
-
-    log(f"[IMDB] Streaming titles (min_year={IMDB_MIN_YEAR}, resume_offset={saved_offset}, series_expand={SERIES_EXPAND_ENABLED})...")
+    """IMDb ke filtered titles aur expanded series/episode queries stream karta hai."""
+    log(f"[IMDB] Streaming titles (min_year={IMDB_MIN_YEAR}, series_expand={SERIES_EXPAND_ENABLED})...")
     loop = asyncio.get_running_loop()
     count = 0
-    current_idx = 0
     gen = _iter_all_imdb_titles_sync(IMDB_MAX_QUERIES)
 
     def _pull_chunk(size: int = 250):
@@ -352,24 +282,10 @@ async def stream_imdb_queries(client: Client, dest_chat, sent_col, state_col) ->
         if not chunk:
             break
         for q in chunk:
-            current_idx += 1
-            if current_idx <= saved_offset:
-                continue
             await process_query(client, q, dest_chat, sent_col, state_col)
             count += 1
-            if count % 10 == 0:
-                await state_col.update_one(
-                    {"_id": "archiver_state"},
-                    {"$set": {"imdb_offset": current_idx, "updated_at": datetime.now(timezone.utc)}},
-                    upsert=True,
-                )
 
-    await state_col.update_one(
-        {"_id": "archiver_state"},
-        {"$set": {"imdb_offset": 0, "updated_at": datetime.now(timezone.utc)}},
-        upsert=True,
-    )
-    log(f"[IMDB] Finished streaming {count} new IMDb queries.")
+    log(f"[IMDB] Finished streaming {count} IMDb queries.")
     return count
 
 
@@ -748,3 +664,4 @@ if __name__ == "__main__":
     except Exception:
         log("[TOP-FATAL]\n" + traceback.format_exc())
         sys.exit(1)
+    
