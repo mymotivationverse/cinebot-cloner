@@ -62,33 +62,45 @@ MAX_INLINE_PAGES = int(os.environ.get("MAX_INLINE_PAGES", "8"))
 
 IMDB_ENABLED = os.environ.get("IMDB_QUERIES_ENABLED", "true").lower() == "true"
 IMDB_MAX_QUERIES = int(os.environ.get("IMDB_MAX_QUERIES", "0"))  # 0 = all matching titles
-IMDB_MIN_YEAR = int(os.environ.get("IMDB_MIN_YEAR", "1990"))
+IMDB_MIN_YEAR = int(os.environ.get("IMDB_MIN_YEAR", "1985"))
+IMDB_MIN_VOTES = int(os.environ.get("IMDB_MIN_VOTES", "200"))
+IMDB_PRIORITIZE_POPULAR = os.environ.get("IMDB_PRIORITIZE_POPULAR", "true").lower() == "true"
+IMDB_HINDI_AKAS_BOOST = os.environ.get("IMDB_HINDI_AKAS_BOOST", "true").lower() == "true"
 IMDB_BASICS_URL = os.environ.get(
     "IMDB_BASICS_URL",
     "https://datasets.imdbws.com/title.basics.tsv.gz",
 ).strip()
+IMDB_RATINGS_URL = os.environ.get(
+    "IMDB_RATINGS_URL",
+    "https://datasets.imdbws.com/title.ratings.tsv.gz",
+).strip()
+IMDB_AKAS_URL = os.environ.get(
+    "IMDB_AKAS_URL",
+    "https://datasets.imdbws.com/title.akas.tsv.gz",
+).strip()
 
+HINDI_PRIORITY_ENABLED = os.environ.get("HINDI_PRIORITY_ENABLED", "true").lower() == "true"
+STRICT_HINDI_ONLY = os.environ.get("STRICT_HINDI_ONLY", "true").lower() == "true"
 SERIES_EXPAND_ENABLED = os.environ.get("SERIES_EXPAND_ENABLED", "true").lower() == "true"
 SERIES_MAX_SEASONS = int(os.environ.get("SERIES_MAX_SEASONS", "4"))
 SERIES_MAX_EPISODES = int(os.environ.get("SERIES_MAX_EPISODES", "8"))
 
 DEFAULT_QUERIES = [
-    "2026", "2025", "2024", "2023", "S01", "S02", "S03", "S04", "S05",
-    "Hindi", "English", "Dual", "1080p", "720p", "480p", "WEB-DL", "HDRip",
-    "a", "e", "i", "o", "u", "s", "m", "p", "d", "k", "r", "t", "b", "c",
-    "g", "h", "l", "n", "v", "w", "y", "z"
+    "2026 hindi", "2025 hindi", "2024 hindi", "2023 hindi",
+    "S01 hindi", "S02 hindi", "S03 hindi", "S04 hindi", "S05 hindi",
+    "Hindi dubbed", "Dual audio hindi", "1080p hindi", "720p hindi", "480p hindi",
 ]
 
 
 def _build_10k_queries() -> list[str]:
-    """Bina external env size limit ke 10,000+ unique search queries generate karta hai."""
+    """Hindi aur Hindi-dubbed focused search queries generate karta hai."""
     queries: list[str] = []
     seen: set[str] = set()
 
     def add(q: str):
         item = q.strip()
-        if item and item not in seen:
-            seen.add(item)
+        if item and item.lower() not in seen:
+            seen.add(item.lower())
             queries.append(item)
 
     for q in DEFAULT_QUERIES:
@@ -96,73 +108,43 @@ def _build_10k_queries() -> list[str]:
 
     alphabet = "abcdefghijklmnopqrstuvwxyz"
 
-    for c1 in alphabet:
-        add(c1)
+    for y in range(2026, 1984, -1):
+        add(f"{y} hindi")
+        add(f"{y} hindi dubbed")
 
-    two_letters = []
-    for c1 in alphabet:
-        for c2 in alphabet:
-            pair = f"{c1}{c2}"
-            two_letters.append(pair)
-            add(pair)
-
-    for y in range(2027, 1949, -1):
-        add(str(y))
-
-    for s in range(1, 31):
-        add(f"S{s:02d}")
-        add(f"Season {s}")
-    for e in range(1, 51):
-        add(f"E{e:02d}")
-        add(f"Episode {e}")
-    for s in range(1, 11):
-        for e in range(1, 21):
-            add(f"S{s:02d}E{e:02d}")
+    for s in range(1, 21):
+        add(f"S{s:02d} hindi")
+        add(f"Season {s} hindi")
+    for e in range(1, 31):
+        add(f"E{e:02d} hindi")
+    for s in range(1, 8):
+        for e in range(1, 16):
+            add(f"S{s:02d}E{e:02d} hindi")
 
     base_words = [
-        "hindi", "english", "tamil", "telugu", "malayalam", "kannada", "punjabi",
-        "bhojpuri", "bengali", "marathi", "gujarati", "korean", "japanese", "anime",
-        "dual", "multi", "dubbed", "esub", "1080p", "720p", "480p", "2160p", "4k",
-        "web-dl", "webdl", "webrip", "hdrip", "dvdrip", "brrip", "bluray", "remux",
-        "hdtc", "hdcam", "camrip", "predvd", "x264", "x265", "hevc", "avc", "aac",
-        "movie", "film", "series", "web series", "part", "chapter", "vol", "complete",
-        "the", "and", "of", "in", "to", "for", "with", "on", "at", "from", "by",
-        "love", "war", "king", "queen", "don", "dead", "dark", "night", "day",
-        "man", "girl", "boy", "life", "time", "world", "city", "house", "secret",
-        "blood", "fire", "shadow", "ghost", "killer", "police", "agent", "mission",
-        "khan", "kumar", "singh", "sharma", "kapoor", "verma", "rao", "reddy",
-        "raj", "dev", "vir", "veer", "arjun", "karan", "kabir", "rohan", "rahul",
-        "vikram", "aditya", "tiger", "lion", "dragon", "wolf", "eagle", "cobra",
-        "avengers", "batman", "superman", "spider", "iron", "thor", "hulk", "john",
-        "pathaan", "jawan", "dunki", "animal", "kgf", "rrr", "pushpa", "salaar", "kalki",
-        "mumbai", "delhi", "kolkata", "chennai", "hyderabad", "bangalore", "jaipur",
-        "london", "paris", "tokyo", "seoul", "new york", "dubai", "goa", "kerala",
+        "hindi dubbed", "dual audio", "hindi web series", "hindi movie",
+        "south hindi dubbed", "bollywood", "anime hindi dubbed", "korean hindi dubbed",
+        "1080p hindi", "720p hindi", "480p hindi", "web-dl hindi", "hdrip hindi",
+        "love hindi", "war hindi", "king hindi", "queen hindi", "don hindi",
+        "dark hindi", "night hindi", "ghost hindi", "killer hindi", "police hindi",
+        "khan hindi", "kumar hindi", "singh hindi", "sharma hindi", "raj hindi",
+        "vikram hindi", "arjun hindi", "tiger hindi", "lion hindi", "dragon hindi",
+        "avengers hindi", "batman hindi", "spider hindi", "iron hindi", "thor hindi",
+        "pushpa hindi", "kgf hindi", "rrr hindi", "kalki hindi", "salaar hindi",
     ]
     for w in base_words:
         add(w)
 
-    top_suffixes = [
-        "2026", "2025", "2024", "2023", "2022", "2021", "2020", "2019", "2018",
-        "hindi", "tamil", "telugu", "malayalam", "1080p", "720p", "480p",
-        "webdl", "hdrip", "bluray", "camrip", "s01", "s02", "movie", "series",
-    ]
-    for pair in two_letters:
-        for suf in top_suffixes:
-            add(f"{pair} {suf}")
-            if len(queries) >= 10500:
-                break
-        if len(queries) >= 10500:
-            break
+    for c1 in alphabet:
+        add(f"{c1} hindi")
+        add(f"{c1} hindi dubbed")
 
     for c1 in alphabet:
         for c2 in alphabet:
-            for c3 in alphabet:
-                add(f"{c1}{c2}{c3}")
-                if len(queries) >= 12500:
-                    break
-            if len(queries) >= 12500:
+            add(f"{c1}{c2} hindi")
+            if len(queries) >= 4000:
                 break
-        if len(queries) >= 12500:
+        if len(queries) >= 4000:
             break
 
     return queries
@@ -171,50 +153,173 @@ def _build_10k_queries() -> list[str]:
 AUTO_10K_QUERIES = _build_10k_queries()
 
 
-def _expand_series_queries(title: str, is_series: bool) -> list[str]:
+def _expand_title_queries(title: str, is_series: bool) -> list[str]:
     """
-    Kisi series ya season-oriented query ke liye alag-alag season/episode
-    queries banata hai taaki zyada episodes mil sakein.
+    Hindi / Hindi-dubbed queries ko sabse pehle rakhta hai, phir zaroorat padne par
+    normal title aur series ke season/episode queries banata hai.
     """
-    if not SERIES_EXPAND_ENABLED:
+    clean_title = re.sub(r"\s+", " ", (title or "").strip())
+    if not clean_title or len(clean_title) > 75:
         return []
 
-    lower_t = title.lower()
+    lower_t = clean_title.lower()
+    has_hindi_tag = bool(re.search(r"\b(hindi|hin|dubbed|dual)\b", lower_t))
     has_season_tag = bool(re.search(r"\b(s\d{1,2}|season\s*\d{1,2})\b", lower_t))
-    if not is_series and not has_season_tag:
-        return []
+    base_title = re.sub(
+        r"\b(s\d{1,2}(e\d{1,2})?|season\s*\d{1,2}|hindi|hin|dubbed|dual)\b",
+        "",
+        clean_title,
+        flags=re.IGNORECASE,
+    ).strip()
+    base_title = re.sub(r"\s+", " ", base_title) or clean_title
 
-    base_title = re.sub(r"\b(s\d{1,2}(e\d{1,2})?|season\s*\d{1,2})\b", "", title, flags=re.IGNORECASE).strip()
-    base_title = re.sub(r"\s+", " ", base_title)
-    if not base_title or len(base_title) > 55:
-        return []
+    ordered: list[str] = []
+    seen: set[str] = set()
 
-    expanded: list[str] = []
-    seasons = max(1, min(SERIES_MAX_SEASONS, 10))
-    episodes = max(1, min(SERIES_MAX_EPISODES, 20))
+    def add_q(q: str):
+        item = re.sub(r"\s+", " ", q).strip()
+        key = item.lower()
+        if item and len(item) <= 85 and key not in seen:
+            seen.add(key)
+            ordered.append(item)
 
-    for s in range(1, seasons + 1):
-        s_tag = f"S{s:02d}"
-        expanded.append(f"{base_title} {s_tag}")
-        for e in range(1, episodes + 1):
-            expanded.append(f"{base_title} {s_tag}E{e:02d}")
+    if HINDI_PRIORITY_ENABLED and not has_hindi_tag:
+        add_q(f"{base_title} hindi")
+        add_q(f"{base_title} hindi dubbed")
 
-    return expanded
+    if not STRICT_HINDI_ONLY or has_hindi_tag:
+        add_q(clean_title)
+
+    if SERIES_EXPAND_ENABLED and (is_series or has_season_tag):
+        seasons = max(1, min(SERIES_MAX_SEASONS, 10))
+        episodes = max(1, min(SERIES_MAX_EPISODES, 20))
+        for s in range(1, seasons + 1):
+            s_tag = f"S{s:02d}"
+            if HINDI_PRIORITY_ENABLED and not has_hindi_tag:
+                add_q(f"{base_title} {s_tag} hindi")
+            if not STRICT_HINDI_ONLY or has_hindi_tag:
+                add_q(f"{base_title} {s_tag}")
+            for e in range(1, episodes + 1):
+                ep_tag = f"{s_tag}E{e:02d}"
+                if HINDI_PRIORITY_ENABLED and not has_hindi_tag:
+                    add_q(f"{base_title} {ep_tag} hindi")
+                if not STRICT_HINDI_ONLY or has_hindi_tag:
+                    add_q(f"{base_title} {ep_tag}")
+
+    return ordered
+
+
+def is_hindi_or_dubbed_match(item, msg=None) -> bool:
+    """Check karta hai ki result/message Hindi ya Hindi-dubbed hai ya nahi."""
+    if not STRICT_HINDI_ONLY:
+        return True
+
+    parts = [
+        getattr(item, "title", "") or "",
+        getattr(item, "description", "") or "",
+    ]
+    if msg is not None:
+        parts.append(getattr(msg, "caption", None) or getattr(msg, "text", None) or "")
+        for media_attr in ("document", "video", "audio"):
+            media = getattr(msg, media_attr, None)
+            if media and getattr(media, "file_name", None):
+                parts.append(media.file_name)
+
+    blob = " ".join(parts).lower()
+    return bool(
+        re.search(
+            r"\b(hindi|hin|dubbed|dual|multi|bollywood|hsub|esub)\b",
+            blob,
+        )
+    )
+
+
+def _fetch_popular_tconsts_sync(min_votes: int = 200) -> dict[str, int]:
+    """IMDb title.ratings.tsv.gz se min_votes se zyada vote wale tconst -> votes map laata hai."""
+    popular: dict[str, int] = {}
+    if not IMDB_PRIORITIZE_POPULAR or not IMDB_RATINGS_URL:
+        return popular
+
+    req = urllib.request.Request(
+        IMDB_RATINGS_URL,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            with gzip.GzipFile(fileobj=resp) as gz:
+                text_stream = io.TextIOWrapper(gz, encoding="utf-8", errors="ignore", newline="")
+                reader = csv.DictReader(text_stream, delimiter="\t")
+                for row in reader:
+                    tconst = (row.get("tconst") or "").strip()
+                    votes_str = (row.get("numVotes") or "0").strip()
+                    if tconst and votes_str.isdigit():
+                        votes = int(votes_str)
+                        if votes >= min_votes:
+                            popular[tconst] = votes
+    except Exception as e:
+        log(f"[IMDB] Ratings lookup skipped ({repr(e)}), continuing with basics stream.")
+    return popular
+
+
+def _fetch_hindi_akas_tconsts_sync() -> set[str]:
+    """IMDb title.akas.tsv.gz se Hindi / India / dubbed se jude tconst IDs collect karta hai."""
+    hindi_ids: set[str] = set()
+    if not IMDB_HINDI_AKAS_BOOST or not IMDB_AKAS_URL:
+        return hindi_ids
+
+    req = urllib.request.Request(
+        IMDB_AKAS_URL,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            with gzip.GzipFile(fileobj=resp) as gz:
+                text_stream = io.TextIOWrapper(gz, encoding="utf-8", errors="ignore", newline="")
+                reader = csv.DictReader(text_stream, delimiter="\t")
+                for row in reader:
+                    tconst = (row.get("titleId") or "").strip()
+                    if not tconst:
+                        continue
+                    region = (row.get("region") or "").strip().upper()
+                    lang = (row.get("language") or "").strip().lower()
+                    attrs = (row.get("attributes") or "").strip().lower()
+                    types = (row.get("types") or "").strip().lower()
+                    if (
+                        lang == "hi"
+                        or region == "IN"
+                        or "dubbed" in attrs
+                        or "hindi" in attrs
+                        or "dubbing" in types
+                    ):
+                        hindi_ids.add(tconst)
+    except Exception as e:
+        log(f"[IMDB] AKAs Hindi lookup skipped ({repr(e)}).")
+    return hindi_ids
 
 
 def _iter_all_imdb_titles_sync(max_titles: int = 0):
     """
-    IMDb title.basics.tsv.gz se movies aur series stream karta hai
-    (1890s ke silent shorts aur episodes skip karke).
+    Hindi / Hindi-dubbed + popular movies/series ko sabse pehle priority order mein
+    stream karta hai, aur unke Hindi/dubbed queries yield karta hai.
     """
+    popular_votes = _fetch_popular_tconsts_sync(IMDB_MIN_VOTES)
+    hindi_tconsts = _fetch_hindi_akas_tconsts_sync()
+    if popular_votes:
+        log(f"[IMDB] Loaded {len(popular_votes)} rated titles (numVotes>={IMDB_MIN_VOTES}).")
+    if hindi_tconsts:
+        log(f"[IMDB] Identified {len(hindi_tconsts)} Hindi/India/dubbed titles.")
+
     req = urllib.request.Request(
         IMDB_BASICS_URL,
         headers={"User-Agent": "Mozilla/5.0"},
     )
-    prev_norm = None
     yielded = 0
+    seen_queries: set[str] = set()
     allowed_types = {"movie", "tvSeries", "tvMovie", "tvMiniSeries"}
     series_types = {"tvSeries", "tvMiniSeries"}
+
+    scored_items: list[tuple[int, str, bool]] = []
+    other_items: list[tuple[str, bool]] = []
 
     with urllib.request.urlopen(req, timeout=60) as resp:
         with gzip.GzipFile(fileobj=resp) as gz:
@@ -238,34 +343,55 @@ def _iter_all_imdb_titles_sync(max_titles: int = 0):
 
                 clean_title = re.sub(r"\s+", " ", raw_title).strip()
                 norm = clean_title.lower()
-                if norm in {"\\n", "n/a"} or norm == prev_norm:
+                if norm in {"\\n", "n/a"}:
                     continue
 
-                prev_norm = norm
+                tconst = (row.get("tconst") or "").strip()
                 is_series = t_type in series_types
-                yield clean_title
+                is_hindi = tconst in hindi_tconsts or bool(re.search(r"\b(hindi|bollywood|dubbed)\b", norm))
+                votes = popular_votes.get(tconst, 0)
+
+                if is_hindi or votes > 0:
+                    score = (10_000_000 if is_hindi else 0) + votes
+                    scored_items.append((score, clean_title, is_series))
+                elif not STRICT_HINDI_ONLY:
+                    other_items.append((clean_title, is_series))
+
+    scored_items.sort(key=lambda x: x[0], reverse=True)
+
+    for _, title, is_series in scored_items:
+        for q in _expand_title_queries(title, is_series):
+            qk = q.lower()
+            if qk not in seen_queries:
+                seen_queries.add(qk)
+                yield q
                 yielded += 1
                 if max_titles > 0 and yielded >= max_titles:
-                    break
+                    return
 
-                for sub_q in _expand_series_queries(clean_title, is_series):
-                    sub_norm = sub_q.lower()
-                    if sub_norm != prev_norm:
-                        prev_norm = sub_norm
-                        yield sub_q
-                        yielded += 1
-                        if max_titles > 0 and yielded >= max_titles:
-                            break
-
+    for title, is_series in other_items:
+        for q in _expand_title_queries(title, is_series):
+            qk = q.lower()
+            if qk not in seen_queries:
+                seen_queries.add(qk)
+                yield q
+                yielded += 1
                 if max_titles > 0 and yielded >= max_titles:
-                    break
+                    return
 
 
 async def stream_imdb_queries(client: Client, dest_chat, sent_col, state_col) -> int:
-    """IMDb ke filtered titles aur expanded series/episode queries stream karta hai."""
-    log(f"[IMDB] Streaming titles (min_year={IMDB_MIN_YEAR}, series_expand={SERIES_EXPAND_ENABLED})...")
+    """Hindi/Hindi-dubbed IMDb titles stream karta hai aur jahan tak nikal liya wahan se aage badhta hai."""
+    state = await state_col.find_one({"_id": "archiver_state"}) or {}
+    saved_offset = int(state.get("imdb_offset") or 0)
+
+    log(
+        f"[IMDB] Streaming titles (min_year={IMDB_MIN_YEAR}, min_votes={IMDB_MIN_VOTES}, "
+        f"strict_hindi={STRICT_HINDI_ONLY}, resume_offset={saved_offset}, series_expand={SERIES_EXPAND_ENABLED})..."
+    )
     loop = asyncio.get_running_loop()
     count = 0
+    current_idx = 0
     gen = _iter_all_imdb_titles_sync(IMDB_MAX_QUERIES)
 
     def _pull_chunk(size: int = 250):
@@ -282,10 +408,24 @@ async def stream_imdb_queries(client: Client, dest_chat, sent_col, state_col) ->
         if not chunk:
             break
         for q in chunk:
+            current_idx += 1
+            if current_idx <= saved_offset:
+                continue
             await process_query(client, q, dest_chat, sent_col, state_col)
             count += 1
+            if count % 5 == 0:
+                await state_col.update_one(
+                    {"_id": "archiver_state"},
+                    {"$set": {"imdb_offset": current_idx, "updated_at": datetime.now(timezone.utc)}},
+                    upsert=True,
+                )
 
-    log(f"[IMDB] Finished streaming {count} IMDb queries.")
+    await state_col.update_one(
+        {"_id": "archiver_state"},
+        {"$set": {"imdb_offset": 0, "updated_at": datetime.now(timezone.utc)}},
+        upsert=True,
+    )
+    log(f"[IMDB] Finished streaming {count} new IMDb queries.")
     return count
 
 
@@ -296,11 +436,7 @@ async def get_queries() -> list[str]:
         expanded_items: list[str] = []
         seen: set[str] = set()
         for it in items:
-            k = it.lower()
-            if k not in seen:
-                seen.add(k)
-                expanded_items.append(it)
-            for sub_q in _expand_series_queries(it, is_series=False):
+            for sub_q in _expand_title_queries(it, is_series=False):
                 sk = sub_q.lower()
                 if sk not in seen:
                     seen.add(sk)
@@ -383,6 +519,10 @@ async def _process_single_result_page(client: Client, inline_res, query: str, de
         return False
 
     for idx, item in enumerate(results, start=1):
+        if STRICT_HINDI_ONLY and not is_hindi_or_dubbed_match(item):
+            log(f"[SKIP-LANG] p{page_no} ({idx}/{len(results)}) not Hindi/dubbed")
+            continue
+
         pre_key = build_pre_key(item)
         if pre_key.startswith("meta:") and await sent_col.find_one({"meta_key": pre_key}):
             log(f"[SKIP-PRE] p{page_no} ({idx}/{len(results)}) {pre_key[:65]}")
@@ -440,6 +580,10 @@ async def _process_single_result_page(client: Client, inline_res, query: str, de
 
         if not new_msg:
             log(f"[WARN] p{page_no} ({idx}/{len(results)}) Saved Messages mein naya message nahi mila.")
+            continue
+
+        if STRICT_HINDI_ONLY and not is_hindi_or_dubbed_match(item, new_msg):
+            log(f"[SKIP-LANG] p{page_no} ({idx}/{len(results)}) msg not Hindi/dubbed")
             continue
 
         final_key = build_final_key(item, new_msg)
@@ -541,10 +685,10 @@ async def process_query(client: Client, query: str, dest_chat, sent_col, state_c
             break
         seen_offsets.add(next_off_str)
         offset = next_off
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.25)
 
     if not any_results:
-        await asyncio.sleep(0.35)
+        await asyncio.sleep(0.15)
 
     await state_col.update_one(
         {"_id": "archiver_state"},
@@ -664,4 +808,3 @@ if __name__ == "__main__":
     except Exception:
         log("[TOP-FATAL]\n" + traceback.format_exc())
         sys.exit(1)
-    
